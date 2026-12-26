@@ -1,0 +1,6 @@
+verify:
+  image: python:3.13-slim
+  script:
+    - python -m unittest -v
+    - python optimize.py > generated.md
+    - diff -u EXAMPLE.md generated.md

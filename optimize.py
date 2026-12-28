@@ -2,18 +2,43 @@
 import argparse
 import csv
 import json
+import logging
+import os
 from collections import defaultdict
 from datetime import date, datetime, timedelta, timezone
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 D = Decimal
+logger = logging.getLogger(__name__)
 CHECKS = {
     "EC2": "Compare running hours and CPU with memory and peak load before resizing.",
     "RDS": "Check instance hours, storage growth and read replica utilization.",
     "S3": "Compare storage classes, retrieval charges and object age.",
     "VPC": "Inspect NAT bytes, endpoint coverage and cross-zone transfer."
 }
+
+
+class CostAnalysisError(RuntimeError):
+    """Sanitized error raised when cost analysis cannot be completed."""
+
+
+def _parse_cost(raw):
+    if isinstance(raw, bool) or raw is None:
+        raise ValueError("Invalid UnblendedCost amount")
+    try:
+        amount = D(str(raw))
+    except (InvalidOperation, TypeError, ValueError):
+        raise ValueError("Invalid UnblendedCost amount") from None
+    if not amount.is_finite():
+        raise ValueError("Invalid UnblendedCost amount")
+    return amount
+
+
+def _mapping(value, field):
+    if not isinstance(value, dict):
+        raise ValueError(f"Invalid Cost Explorer response: {field}")
+    return value
 
 
 def compare(days, end, threshold=D("10")):
@@ -23,9 +48,7 @@ def compare(days, end, threshold=D("10")):
     totals = defaultdict(lambda: [D(0), D(0)])
     for day, charges in days.items():
         for service, raw in charges.items():
-            amount = D(str(raw))
-            if not amount.is_finite():
-                raise ValueError("Non-finite amount")
+            amount = _parse_cost(raw)
             totals[service][int(day >= end - timedelta(days=7))] += amount
     rows = []
     for service, (old, new) in sorted(totals.items()):
@@ -42,25 +65,60 @@ def compare(days, end, threshold=D("10")):
 
 
 def collect(client, end):
-    request = dict(TimePeriod={"Start": str(end-timedelta(days=14)), "End": str(end)},
+    start = end - timedelta(days=14)
+    request = dict(TimePeriod={"Start": str(start), "End": str(end)},
                    Granularity="DAILY", Metrics=["UnblendedCost"],
                    GroupBy=[{"Type": "DIMENSION", "Key": "SERVICE"}])
     days, estimated, tokens = {}, set(), set()
     while True:
-        page = client.get_cost_and_usage(**request)
-        for item in page["ResultsByTime"]:
-            day = date.fromisoformat(item["TimePeriod"]["Start"])
+        try:
+            page = client.get_cost_and_usage(**request)
+        except Exception as exc:
+            logger.error("cost_explorer_request_failed",
+                         extra={"error_type": type(exc).__name__})
+            raise CostAnalysisError("Cost Explorer request failed") from None
+        page = _mapping(page, "page")
+        results = page.get("ResultsByTime")
+        if not isinstance(results, list):
+            raise ValueError("Invalid Cost Explorer response: ResultsByTime")
+        for item in results:
+            item = _mapping(item, "result")
+            period = _mapping(item.get("TimePeriod"), "TimePeriod")
+            raw_day = period.get("Start")
+            if not isinstance(raw_day, str):
+                raise ValueError("Invalid Cost Explorer response: TimePeriod.Start")
+            try:
+                day = date.fromisoformat(raw_day)
+            except ValueError:
+                raise ValueError("Invalid Cost Explorer response: TimePeriod.Start") from None
+            if day.isoformat() != raw_day or not start <= day < end:
+                raise ValueError("Invalid Cost Explorer response: date outside requested range")
+            if "Estimated" in item and not isinstance(item["Estimated"], bool):
+                raise ValueError("Invalid Cost Explorer response: Estimated")
             bucket = days.setdefault(day, defaultdict(Decimal))
             if item.get("Estimated"):
                 estimated.add(str(day))
-            for group in item["Groups"]:
-                cost = group["Metrics"]["UnblendedCost"]
-                if cost["Unit"] != "USD":
+            groups = item.get("Groups")
+            if not isinstance(groups, list):
+                raise ValueError("Invalid Cost Explorer response: Groups")
+            for group in groups:
+                group = _mapping(group, "group")
+                keys = group.get("Keys")
+                if (not isinstance(keys, list) or len(keys) != 1 or
+                        not isinstance(keys[0], str) or not keys[0]):
+                    raise ValueError("Invalid Cost Explorer response: Keys")
+                metrics = _mapping(group.get("Metrics"), "Metrics")
+                cost = _mapping(metrics.get("UnblendedCost"), "UnblendedCost")
+                if cost.get("Unit") != "USD":
                     raise ValueError("Only USD is supported")
-                bucket[group["Keys"][0]] += D(cost["Amount"])
+                if "Amount" not in cost:
+                    raise ValueError("Invalid Cost Explorer response: UnblendedCost.Amount")
+                bucket[keys[0]] += _parse_cost(cost["Amount"])
         token = page.get("NextPageToken")
-        if not token:
+        if token is None:
             return days, sorted(estimated)
+        if not isinstance(token, str) or not token:
+            raise ValueError("Invalid Cost Explorer response: NextPageToken")
         if token in tokens:
             raise ValueError("Repeated page token")
         tokens.add(token)
@@ -74,8 +132,16 @@ def analyze(client, end, threshold=D(10)):
 
 
 def lambda_handler(event, context):
-    import boto3
-    return analyze(boto3.client("ce", region_name="us-east-1"), datetime.now(timezone.utc).date())
+    try:
+        threshold = D(os.environ.get("FINOPS_THRESHOLD", "10"))
+        if not threshold.is_finite() or threshold < 0:
+            raise ValueError("Invalid threshold")
+        import boto3
+        return analyze(boto3.client("ce", region_name="us-east-1"),
+                       datetime.now(timezone.utc).date(), threshold)
+    except Exception as exc:
+        logger.error("cost_analysis_failed", extra={"error_type": type(exc).__name__})
+        raise CostAnalysisError("Cost analysis failed") from None
 
 
 def csv_report(rows, path):

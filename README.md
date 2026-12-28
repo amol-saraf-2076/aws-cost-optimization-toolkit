@@ -31,7 +31,11 @@ The live path requires Cost Explorer and ce:GetCostAndUsage. API requests may in
 
 ## Lambda and budget integration
 
-For scheduled use, package optimize.py and its dependencies for Python 3.13. Use optimize.lambda_handler with a read-only execution role. A Step Functions task can consume the returned JSON. Protect the report as billing data. The function makes no infrastructure changes.
+For scheduled use, package optimize.py and its dependencies for Python 3.13. Use `optimize.lambda_handler` with a read-only execution role. Configure the optional `FINOPS_THRESHOLD` Lambda environment variable as a non-negative USD amount; it defaults to `10`, matching the command-line and `analyze()` defaults. Invalid settings or failed analysis raise a sanitized `CostAnalysisError`. Structured error logs include an event name and exception type only, not API response or billing data. A Step Functions task can consume the returned JSON. Protect the report as billing data. The function makes no infrastructure changes.
+
+The example [read-only IAM policy](examples/cost-explorer-readonly-policy.json) grants `ce:GetCostAndUsage` and narrowly scoped CloudWatch Logs permissions. Cost Explorer does not support resource-level authorization for this action, so its `Resource: "*"` is required. Replace `<function-name>` with the deployed function's log group name and review the policy against your account's logging setup before use.
+
+CI runs the unittest suite against synthetic and mocked data and checks that `optimize.py` output matches `EXAMPLE.md`. GitHub Actions are pinned to verified commit SHAs. Tests and fixture checks do not call AWS.
 
 Pair the analysis with the [published monthly AWS Budgets module](https://registry.terraform.io/modules/amol-saraf-2076/cloudops-toolkit/aws/latest). Check utilization, service objectives and commitment coverage before recommending any change. Reported increases are not projected savings.
 
